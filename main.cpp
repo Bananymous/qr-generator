@@ -15,33 +15,59 @@ struct BitStream
 {
 	void append(uint32_t value, size_t bits)
 	{
-		for (size_t i = bits; i > 0; i--)
+		assert(m_length + bits <= m_data.size() * 8);
+		assert(bits <= 32);
+
+		while (bits > 0)
 		{
-			if ((length % 8) == 0)
-				data.emplace_back(0);
+			const size_t rem = m_length % 8;
+			const size_t copy = std::min(bits, 8 - rem);
+			const uint8_t mask = (1u << copy) - 1;
+			const uint8_t shift = 8 - rem - copy;
 
-			data.back() <<= 1;
-			if ((value >> (i - 1)) & 1)
-				data.back() |= 1;
+			m_data[m_length / 8] |= ((value >> (bits - copy)) & mask) << shift;
 
-			length++;
+			m_length += copy;
+			bits -= copy;
 		}
+	}
+
+	void append_zeroes(size_t bits)
+	{
+		assert(m_length + bits <= m_data.size() * 8);
+		m_length += bits;
 	}
 
 	bool operator[](size_t index) const
 	{
-		assert(index < length);
-
+		assert(index < m_length);
 		const size_t byte = index / 8;
-		const size_t bit = index % 8;
-
-		const size_t bits = std::min<size_t>(8, length - byte * 8);
-
-		return !!((data[byte] >> (bits - bit - 1)) & 1);
+		const size_t bit  = index % 8;
+		return (m_data[byte] & (0x80 >> bit)) != 0;
 	}
 
-	std::vector<uint8_t> data;
-	size_t length { 0 };
+	void set_byte_capacity(size_t bytes)
+	{
+		m_data.resize(bytes, 0);
+	}
+
+	void set_data(std::vector<uint8_t>&& data, size_t bits)
+	{
+		assert(data.size() >= (bits + 7) / 8);
+		m_data = std::move(data);
+		m_length = bits;
+	}
+
+	std::span<const uint8_t> data_span() const
+	{
+		return { m_data.data(), m_length / 8 };
+	}
+
+	size_t length() const { return m_length; }
+
+private:
+	std::vector<uint8_t> m_data;
+	size_t m_length { 0 };
 };
 
 struct GF256
@@ -380,6 +406,11 @@ static QRInfo generate_data(std::span<const uint8_t> data, ErrorCorrection error
 	}
 	assert(qr_info.version != 0xFF);
 
+	auto ec_info = s_ec_block_info[qr_info.version - 1][static_cast<size_t>(qr_info.error_correction)];
+	const size_t max_bytes = ec_info[1] * ec_info[2] + ec_info[3] * ec_info[4];
+
+	qr_info.bits.set_byte_capacity(max_bytes);
+
 	// byte mode
 	qr_info.bits.append(0b0100, 4);
 
@@ -390,25 +421,24 @@ static QRInfo generate_data(std::span<const uint8_t> data, ErrorCorrection error
 	for (size_t i = 0; i < data.size(); i++)
 		qr_info.bits.append(data[i], 8);
 
-	auto ec_info = s_ec_block_info[qr_info.version - 1][static_cast<size_t>(qr_info.error_correction)];
-	const size_t max_bits = (ec_info[1] * ec_info[2] + ec_info[3] * ec_info[4]) * 8;
-	assert(qr_info.bits.length <= max_bits);
+	const size_t max_bits = max_bytes * 8;
+	assert(qr_info.bits.length() <= max_bits);
 
 	// terminator
-	if (const size_t missing = max_bits - qr_info.bits.length; missing < 4)
-		qr_info.bits.append(0, missing);
+	if (const size_t missing = max_bits - qr_info.bits.length(); missing < 4)
+		qr_info.bits.append_zeroes(missing);
 	else
-		qr_info.bits.append(0, 4);
+		qr_info.bits.append_zeroes(4);
 
 	// byte align
-	if (const size_t rem = qr_info.bits.length % 8)
-		qr_info.bits.append(0, 8 - rem);
+	if (const size_t rem = qr_info.bits.length() % 8)
+		qr_info.bits.append_zeroes(8 - rem);
 
 	// add pad bytes
-	for (bool toggle = true; qr_info.bits.length < max_bits; toggle = !toggle)
+	for (bool toggle = true; qr_info.bits.length() < max_bits; toggle = !toggle)
 		qr_info.bits.append(toggle ? 0b11101100 : 0b00010001, 8);
 
-	std::span<const uint8_t> data_words = qr_info.bits.data;
+	auto data_words = qr_info.bits.data_span();
 
 	// break into data blocks for error correction
 	std::vector<std::span<const uint8_t>> data_blocks;
@@ -427,34 +457,39 @@ static QRInfo generate_data(std::span<const uint8_t> data, ErrorCorrection error
 	assert(data_words.empty());
 
 	// calculate error blocks
-	const auto generator = get_generator(ec_info[0]);
 	std::vector<std::vector<uint8_t>> ec_blocks;
-	for (const auto& data_block : data_blocks)
-		ec_blocks.emplace_back(get_remainder(data_block, generator));
+	ec_blocks.resize(data_blocks.size());
+	const auto generator = get_generator(ec_info[0]);
+	for (size_t i = 0; i < data_blocks.size(); i++)
+		ec_blocks[i] = get_remainder(data_blocks[i], generator);
+
+	constexpr uint8_t remainer_bits_lookup[] {
+		0, 7, 7, 7, 7, 7, 0, 0, 0, 0, 0, 0, 0, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 3, 0, 0, 0, 0, 0, 0,
+	};
+	const size_t remainder_bits = remainer_bits_lookup[qr_info.version - 1];
 
 	// interleave data and error blocks
 	std::vector<uint8_t> interleaved;
-	interleaved.reserve(
+	interleaved.resize(
 		ec_info[1] * (ec_info[2] + ec_info[0]) +
-		ec_info[3] * (ec_info[4] + ec_info[0])
+		ec_info[3] * (ec_info[4] + ec_info[0]) +
+		(remainder_bits > 0)
 	);
+
+	size_t byte_index = 0;
 	for (size_t i = 0; i < ec_info[2]; i++)
 		for (size_t j = 0; j < ec_info[1] + ec_info[3]; j++)
-			interleaved.push_back(data_blocks[j][i]);
+			interleaved[byte_index++] = data_blocks[j][i];
 	for (size_t j = 0; j < ec_info[3]; j++)
-		interleaved.push_back(data_blocks[ec_info[1] + j][ec_info[2]]);
+		interleaved[byte_index++] = data_blocks[ec_info[1] + j][ec_info[2]];
 	for (size_t i = 0; i < ec_info[0]; i++)
 		for (size_t j = 0; j < ec_blocks.size(); j++)
-			interleaved.push_back(ec_blocks[j][i]);
+			interleaved[byte_index++] = ec_blocks[j][i];
+	if (remainder_bits > 0)
+		interleaved[byte_index] = 0;
 
-	// update returned info and append required remainder bits
-	qr_info.bits.data = std::move(interleaved);
-	qr_info.bits.length = qr_info.bits.data.size() * 8;
-
-	constexpr uint8_t remainer_bits[] {
-		0, 7, 7, 7, 7, 7, 0, 0, 0, 0, 0, 0, 0, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 3, 0, 0, 0, 0, 0, 0,
-	};
-	qr_info.bits.append(0, remainer_bits[qr_info.version - 1]);
+	// update returned info with remainder bits
+	qr_info.bits.set_data(std::move(interleaved), byte_index * 8 + remainder_bits);
 
 	return qr_info;
 }
@@ -753,7 +788,7 @@ QRCode generate_qr_code(std::string_view data, ErrorCorrection ec)
 			}
 		}
 
-		assert(index == qr_info.bits.length);
+		assert(index == qr_info.bits.length());
 	}
 
 	const auto mod2_remainder =
